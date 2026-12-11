@@ -1,19 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-永续合约信号扫描 + 邮件提醒（GitHub Actions 版）
+15 分钟均线排列提醒
 
-监控两个品种，代号 B 和 E。
+只做一件事：
+    当 15 分钟 MA5/MA10/MA20/MA30 由「混合」转为「单边排列」时，发一封邮件。
 
-规则：
-  ① 15m 四线 SMA(5/10/20/30) 由「混合」转为单边排列（形成那根才是信号）
-  ② 同根 RSI(14)：空头 0~50，多头 60~100
-  ③ 1h 三线 SMA(5/10/20) 同向排列（取上一个完整小时）
-  ④ 日线三线 SMA(5/10/20) 同向排列（取上一根已收盘日线）
-  ⑤ 止损 = 破坏点 → 信号那根 的区间极值（多取最低、空取最高）
-  ⑥ 止盈 = 2R，止损距离 1%~5%
+不判断方向、不计算止损止盈、不做任何过滤。
 
-合约代码不写在文件里，通过环境变量 INST_B / INST_E 提供；
-未提供时使用内置编码值。
+合约代号用 B、E 表示，具体标识可用环境变量 INST_B / INST_E 覆盖。
 """
 import base64
 import json
@@ -32,10 +26,10 @@ import pandas as pd
 STATE_FILE = "state.json"
 BASE_URL = ("https://www.okx.com/api/v5/market/history-candles"
             "?instId={inst}&bar=15m&limit=100")
-LOOKBACK_BARS = 3
+LOOKBACK_BARS = 3          # 检查最近 3 根已收盘 K 线，防定时抖动漏掉
+FETCH_BARS = 300           # 只算均线，300 根足够
 BJ = timezone(timedelta(hours=8))
 
-# 代号 → 合约标识（不入库明文，可用环境变量覆盖）
 _ENC = {"B": "QlRDLVVTRFQtU1dBUA==", "E": "RVRILVVTRFQtU1dBUA=="}
 INSTRUMENTS = [
     (code, os.environ.get(f"INST_{code}") or base64.b64decode(enc).decode())
@@ -43,8 +37,7 @@ INSTRUMENTS = [
 ]
 
 
-# ---------------------------------------------------------------- 数据
-def fetch(inst, n=2600):
+def fetch(inst, n=FETCH_BARS):
     url = BASE_URL.format(inst=inst)
     rows, cursor = [], None
     while len(rows) < n:
@@ -70,95 +63,38 @@ def fetch(inst, n=2600):
     return df[["open", "high", "low", "close"]].astype(float)
 
 
-# ---------------------------------------------------------------- 信号
-def scan(df, last_sig_ts):
+def scan(df, last_ts):
+    """返回最近 LOOKBACK_BARS 根里，发生「混合 → 单边排列」的信号"""
     f = df
     for n in (5, 10, 20, 30):
         f[f"s{n}"] = f["close"].rolling(n).mean()
-    d = f["close"].diff()
-    g = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    ls = (-d).clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    f["rsi"] = 100 - 100 / (1 + g / ls.replace(0, np.nan))
 
     bull = (f.s5 > f.s10) & (f.s10 > f.s20) & (f.s20 > f.s30)
     bear = (f.s5 < f.s10) & (f.s10 < f.s20) & (f.s20 < f.s30)
     state = pd.Series(np.where(bull, 1, np.where(bear, -1, 0)), index=f.index)
     prev = state.shift(1)
-    broken = (prev != 0) & (state == 0)
-    bpos = pd.Series(np.where(broken, np.arange(len(f)), np.nan), index=f.index).ffill()
-
-    h = pd.DataFrame({"close": df["close"].resample("1h").last()}).dropna()
-    h["a"] = h["close"].rolling(5).mean()
-    h["b"] = h["close"].rolling(10).mean()
-    h["c"] = h["close"].rolling(20).mean()
-    hb = (h["a"] > h["b"]) & (h["b"] > h["c"])
-    hs = (h["a"] < h["b"]) & (h["b"] < h["c"])
-
-    dd = pd.DataFrame({"close": df["close"].resample("1D").last()}).dropna()
-    dd["a"] = dd["close"].rolling(5).mean()
-    dd["b"] = dd["close"].rolling(10).mean()
-    dd["c"] = dd["close"].rolling(20).mean()
-    du = (dd["a"] > dd["b"]) & (dd["b"] > dd["c"])
-    dn = (dd["a"] < dd["b"]) & (dd["b"] < dd["c"])
-
-    def align(s, delta):
-        z = s.copy()
-        z.index = z.index + delta
-        return z.reindex(f.index, method="ffill")
-
-    HU = align(hb, pd.Timedelta(hours=1)).fillna(False).values
-    HD = align(hs, pd.Timedelta(hours=1)).fillna(False).values
-    DU = align(du, pd.Timedelta(days=1)).fillna(False).values
-    DD = align(dn, pd.Timedelta(days=1)).fillna(False).values
-
-    o, hi, lo, c = f["open"].values, f["high"].values, f["low"].values, f["close"].values
-    rsi = f["rsi"].values
-    stt = state.values
-    bp = bpos.values
-    idx = f.index
 
     out = []
     for i in range(len(f) - LOOKBACK_BARS, len(f)):
         if i < 40:
             continue
-        side = 0
-        if prev.iloc[i] == 0 and stt[i] == 1 and HU[i] and DU[i] and 60 < rsi[i] < 100:
-            side = 1
-        elif prev.iloc[i] == 0 and stt[i] == -1 and HD[i] and DD[i] and 0 < rsi[i] < 50:
-            side = -1
-        if side == 0:
+        if not (prev.iloc[i] == 0 and state.iloc[i] != 0):
+            continue                      # 必须是「混合 → 单边」
+        ts = int(f.index[i].timestamp() * 1000)
+        if ts <= last_ts:
             continue
-        b = bp[i]
-        if np.isnan(b) or i - int(b) < 1:
-            continue
-        b = int(b)
-        sl = lo[b:i + 1].min() if side == 1 else hi[b:i + 1].max()
-        cc = c[i]
-        dist = (cc - sl) / cc if side == 1 else (sl - cc) / cc
-        if not (0.01 <= dist <= 0.05):
-            continue
-        ts = int(idx[i].timestamp() * 1000)
-        if ts <= last_sig_ts:
-            continue
-        out.append(dict(ts=ts, time=idx[i].tz_convert(BJ), side=side, entry=cc,
-                        stop=sl, dist=dist, rsi=rsi[i]))
+        out.append(dict(ts=ts, time=f.index[i].tz_convert(BJ)))
     return out
 
 
-# ---------------------------------------------------------------- 状态
 def load_state():
-    st = {"last_sig_ts": {}, "last_run_date": ""}
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, encoding="utf-8") as f:
-                old = json.load(f)
-            if isinstance(old.get("last_sig_ts"), dict):
-                st.update(old)
-            else:
-                st["last_run_date"] = old.get("last_run_date", "")
+                return json.load(f)
         except Exception:
             pass
-    return st
+    return {"last_sig_ts": {}, "last_run_date": ""}
 
 
 def save_state(st):
@@ -166,7 +102,6 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False, indent=2)
 
 
-# ---------------------------------------------------------------- 邮件
 def send_mail(subject, body):
     user = os.environ.get("MAIL_USER", "")
     pwd = os.environ.get("MAIL_PASS", "")
@@ -186,9 +121,9 @@ def send_mail(subject, body):
     print(f"[已发邮件] {subject} / {body}")
 
 
-# ---------------------------------------------------------------- 主流程
 def main():
     st = load_state()
+    st.setdefault("last_sig_ts", {})
     now_bj = datetime.now(BJ)
     hit = []
 
@@ -198,20 +133,18 @@ def main():
         except Exception as e:
             print(f"{code} 数据获取失败: {e}")
             continue
-        if len(df) < 100:
+        if len(df) < 60:
             print(f"{code} 数据不足")
             continue
         prev_ts = st["last_sig_ts"].get(code, 0)
         sigs = scan(df, prev_ts)
-        for s in sigs:
-            s["code"] = code
-        hit += sigs
-        if not sigs:
-            print(f"{code}：最近 {LOOKBACK_BARS} 根无新信号")
+        hit += [(code, s) for s in sigs]
         st["last_sig_ts"][code] = max([prev_ts] + [s["ts"] for s in sigs])
+        if not sigs:
+            print(f"{code}：最近 {LOOKBACK_BARS} 根无新排列")
 
     if hit:
-        codes = [c for c, _ in INSTRUMENTS if any(s["code"] == c for s in hit)]
+        codes = [c for c, _ in INSTRUMENTS if any(h[0] == c for h in hit)]
         send_mail("邮件", "，".join(f"{c}出现信号" for c in codes))
 
     today = now_bj.strftime("%Y-%m-%d")
