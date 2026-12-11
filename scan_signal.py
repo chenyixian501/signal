@@ -103,12 +103,13 @@ def save_state(st):
 
 
 def send_mail(subject, body):
-    user = os.environ.get("MAIL_USER", "")
-    pwd = os.environ.get("MAIL_PASS", "")
-    to = os.environ.get("MAIL_TO", user)
+    user = (os.environ.get("MAIL_USER") or "").strip()
+    pwd = (os.environ.get("MAIL_PASS") or "").strip()
+    to = (os.environ.get("MAIL_TO") or "").strip() or user
     if not user or not pwd:
-        print("[跳过邮件] 未配置 MAIL_USER / MAIL_PASS")
-        return
+        raise RuntimeError("未配置 MAIL_USER 或 MAIL_PASS")
+    if not to:
+        raise RuntimeError("MAIL_TO 为空，且 MAIL_USER 也为空，无法确定收件人")
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = user
