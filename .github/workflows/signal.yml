@@ -4,10 +4,15 @@ on:
   schedule:
     # 每 15 分钟一次（UTC），在 K 线收盘后 1 分钟
     - cron: '1,16,31,46 * * * *'
-  workflow_dispatch:        # 支持手动触发测试
+  workflow_dispatch:
+    inputs:
+      test_mail:
+        description: '发送一封测试邮件（验证配置）'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write           # 需要写权限来回写 state.json
+  contents: write
 
 jobs:
   scan:
@@ -29,6 +34,9 @@ jobs:
           MAIL_USER: ${{ secrets.MAIL_USER }}
           MAIL_PASS: ${{ secrets.MAIL_PASS }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
+          INST_B: ${{ secrets.INST_B }}
+          INST_E: ${{ secrets.INST_E }}
+          TEST_MAIL: ${{ inputs.test_mail }}
         run: python scan_signal.py
 
       - name: 回写状态

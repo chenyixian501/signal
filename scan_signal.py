@@ -125,6 +125,12 @@ def main():
     st = load_state()
     st.setdefault("last_sig_ts", {})
     now_bj = datetime.now(BJ)
+
+    # 测试模式：只发一封测试邮件，不扫描
+    if os.environ.get("TEST_MAIL", "").strip().lower() in ("1", "true"):
+        send_mail("邮件", "测试")
+        return
+
     hit = []
 
     for code, inst in INSTRUMENTS:
