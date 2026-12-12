@@ -26,7 +26,7 @@ import pandas as pd
 STATE_FILE = "state.json"
 BASE_URL = ("https://www.okx.com/api/v5/market/history-candles"
             "?instId={inst}&bar=15m&limit=100")
-LOOKBACK_BARS = 3          # 检查最近 3 根已收盘 K 线，防定时抖动漏掉
+LOOKBACK_BARS = 16         # 回看 16 根（4 小时），容忍 GitHub 定时任务的延迟
 FETCH_BARS = 300           # 只算均线，300 根足够
 BJ = timezone(timedelta(hours=8))
 
